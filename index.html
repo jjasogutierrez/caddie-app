@@ -90,6 +90,19 @@
   .seg button{flex:1;border:0;background:none;color:var(--muted);font:inherit;font-weight:600;font-size:13.5px;padding:9px 4px;border-radius:8px;cursor:pointer}
   .seg button[aria-pressed=true]{background:var(--accent);color:#fff}
 
+  /* amigos (lista con casillas) */
+  .lbl-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .link-upd{background:none;border:0;color:var(--accent-deep);font:inherit;font-size:12px;font-weight:700;cursor:pointer;text-transform:none;letter-spacing:0;padding:0;text-decoration:underline}
+  .link-upd:disabled{opacity:.5;cursor:default}
+  .amigos{display:grid;grid-template-columns:1fr;gap:2px;max-height:230px;overflow:auto;
+    border:1px solid var(--line);border-radius:var(--radius-sm);padding:6px;background:var(--surface-2)}
+  .amigo{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:500;color:var(--ink);
+    text-transform:none;letter-spacing:0;margin:0;padding:8px 6px;border-radius:8px;cursor:pointer}
+  .amigo:hover{background:var(--surface)}
+  .amigo input{width:19px;height:19px;flex:0 0 auto;accent-color:var(--accent)}
+  .amigo span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .amigos .vacio{color:var(--muted);font-size:13px;font-weight:400;padding:8px 6px}
+
   .btn{width:100%;border:0;border-radius:var(--radius-sm);padding:13px;font:inherit;font-weight:700;font-size:15px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px}
   .btn.primary{background:var(--accent);color:#fff}
   .btn.primary:active{background:var(--accent-deep)}
@@ -181,8 +194,12 @@
         </div>
       </div>
       <div class="field">
-        <label for="r-amigos">Amigos (por nombre, separados por coma)</label>
-        <input type="text" id="r-amigos" placeholder="Ej: Murillo, Cañal — vacío = solo tú">
+        <div class="lbl-row">
+          <label style="margin:0">Amigos que juegan contigo</label>
+          <button type="button" class="link-upd" id="r-upd">Actualizar lista</button>
+        </div>
+        <div class="amigos" id="r-amigos"></div>
+        <p class="hint">Marca con quién juegas (vacío = solo tú). Tú vas siempre incluido.</p>
       </div>
       <button class="btn primary" id="r-guardar">Programar reserva</button>
       <button class="btn ghost" id="r-probar">Probar disparo ahora (prueba)</button>
@@ -245,8 +262,12 @@
         </div>
       </div>
       <div class="field">
-        <label for="c-amigos">Amigos</label>
-        <input type="text" id="c-amigos" placeholder="Ej: Murillo — vacío = solo tú">
+        <div class="lbl-row">
+          <label style="margin:0">Amigos que juegan contigo</label>
+          <button type="button" class="link-upd" id="c-upd">Actualizar lista</button>
+        </div>
+        <div class="amigos" id="c-amigos"></div>
+        <p class="hint">Marca con quién juegas (vacío = solo tú).</p>
       </div>
       <button class="btn primary" id="c-vigilar">Vigilar ahora</button>
       <p class="hint">Vigila hasta ~50 min y reserva en cuanto haya hueco.</p>
@@ -301,7 +322,7 @@
     </div>
     <button class="btn primary" id="s-save">Conectar</button>
     <p class="hint" id="s-err"></p>
-    <p class="muted" style="text-align:center;margin-top:10px">Caddie v3</p>
+    <p class="muted" style="text-align:center;margin-top:10px">Caddie v4</p>
   </div>
 </div>
 
@@ -310,15 +331,19 @@
 <script>
 "use strict";
 const LS = "caddie_panel_cfg";
-let cfg = null;      // {user, repo, token}
-let cfgIni = null;   // {content, sha}
+let cfg = null;        // {user, repo, token}
+let cfgIni = null;     // {content, sha}
+let contactos = [];    // [{Codigo, Nombre}]
+let contactosSha = null;
 
 // ---------- helpers ----------
 const $ = s => document.querySelector(s);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function toast(msg, err){
   const t = $("#toast"); t.textContent = msg; t.className = "show" + (err?" err":"");
   setTimeout(()=>{ t.className = err?"err":""; }, err?4200:2600);
 }
+function esc(s){ return String(s==null?"":s).replace(/[&<>"]/g, m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m])); }
 function loadCfg(){ try{ const r = localStorage.getItem(LS); return r?JSON.parse(r):null; }catch(e){ return null; } }
 function saveCfg(c){ try{ localStorage.setItem(LS, JSON.stringify(c)); }catch(e){} }
 
@@ -336,7 +361,6 @@ function b64encode(str){
 async function gh(path, opts){
   opts = opts||{};
   const method = opts.method||"GET";
-  // rompe la cache de GitHub para no recibir 304 sin cuerpo
   const bust = (method==="GET") ? (path.includes("?")?"&":"?")+"_="+Date.now() : "";
   const ctrl = new AbortController();
   const to = setTimeout(()=>ctrl.abort(), 15000);
@@ -355,8 +379,7 @@ async function gh(path, opts){
     });
   }catch(err){
     clearTimeout(to);
-    const e = new Error(err.name==="AbortError" ? "GitHub tardó demasiado. Reintenta." : "Sin conexión con GitHub.");
-    throw e;
+    throw new Error(err.name==="AbortError" ? "GitHub tardó demasiado. Reintenta." : "Sin conexión con GitHub.");
   }
   clearTimeout(to);
   if(res.status===204) return {};
@@ -388,6 +411,62 @@ async function putConfigIni(newContent, msg){
 async function dispatch(workflow, inputs){
   await gh("/actions/workflows/"+workflow+"/dispatches", { method:"POST", body:{ ref:"main", inputs: inputs||{} } });
 }
+
+// ---------- contactos ----------
+async function cargarContactos(){
+  try{
+    const d = await gh("/contents/contactos.json");
+    contactosSha = d.sha;
+    const arr = JSON.parse(b64decode(d.content));
+    contactos = Array.isArray(arr) ? arr : [];
+  }catch(e){
+    contactos = []; contactosSha = null;   // aún no se ha generado
+  }
+}
+function renderAmigos(cont, seleccion){
+  const box = $("#"+cont);
+  if(!box) return;
+  const sel = (seleccion||[]).map(String);
+  if(!contactos.length){
+    box.innerHTML = '<p class="vacio">Aún no tienes la lista. Pulsa <b>“Actualizar lista”</b> para traerla del club.</p>';
+    return;
+  }
+  box.innerHTML = contactos.map(c=>{
+    const on = sel.includes(String(c.Codigo)) ? "checked" : "";
+    return '<label class="amigo"><input type="checkbox" value="'+esc(c.Codigo)+'" '+on+'><span>'+esc(c.Nombre)+'</span></label>';
+  }).join("");
+}
+function amigosMarcados(cont){
+  return [...document.querySelectorAll("#"+cont+" input:checked")].map(i=>i.value);
+}
+async function actualizarContactos(btnId){
+  const btn = $("#"+btnId); if(btn){ btn.disabled = true; btn.textContent = "Actualizando…"; }
+  const prev = contactosSha;
+  try{
+    await dispatch("contactos.yml");
+    toast("Bajando tu lista de amigos… (~30s)");
+    let ok = false;
+    for(let i=0;i<22;i++){
+      await sleep(4000);
+      try{
+        const d = await gh("/contents/contactos.json");
+        if(d && d.sha && d.sha!==prev){
+          contactosSha = d.sha;
+          const arr = JSON.parse(b64decode(d.content));
+          contactos = Array.isArray(arr) ? arr : [];
+          renderAmigos("r-amigos", amigosMarcados("r-amigos"));
+          renderAmigos("c-amigos", amigosMarcados("c-amigos"));
+          toast("Lista actualizada: "+contactos.length+" contactos");
+          ok = true; break;
+        }
+      }catch(e){ /* puede no existir todavía: seguimos esperando */ }
+    }
+    if(!ok) toast("Tardó más de lo normal. Prueba a actualizar otra vez en un momento.", true);
+  }catch(e){ toast(errMsg(e), true); }
+  if(btn){ btn.disabled = false; btn.textContent = "Actualizar lista"; }
+}
+$("#r-upd").addEventListener("click", ()=>actualizarContactos("r-upd"));
+$("#c-upd").addEventListener("click", ()=>actualizarContactos("c-upd"));
 
 // ---------- form helpers ----------
 function seg(id){ return $("#"+id).getAttribute("data-val"); }
@@ -432,9 +511,8 @@ $("#r-guardar").addEventListener("click", async ()=>{
     c = setKey(c,"fecha", fecha);
     c = setKey(c,"horas", franja("r-desde","r-hasta"));
     c = setKey(c,"campos", seg("r-campo"));
-    c = setKey(c,"amigos", $("#r-amigos").value.trim());
+    c = setKey(c,"amigos", amigosMarcados("r-amigos").join(","));
     await putConfigIni(c, "Programar reserva "+fecha);
-    // dia de apertura = fecha - 2
     const d = new Date(+fecha.slice(0,4),+fecha.slice(4,6)-1,+fecha.slice(6,8)); d.setDate(d.getDate()-2);
     const ap = d.toLocaleDateString("es-ES",{weekday:"long", day:"numeric", month:"long"});
     $("#r-hint").innerHTML = "Programado. El robot disparará el <b>"+ap+" a las 8:30</b> para tu partida del "+fmtDia(fecha)+".";
@@ -465,7 +543,7 @@ $("#c-vigilar").addEventListener("click", async ()=>{
   if(!fecha){ toast("Elige el día", true); return; }
   const btn=$("#c-vigilar"); btn.disabled=true; btn.textContent="Lanzando…";
   try{
-    await dispatch("vigilante.yml", { fecha, horas: franja("c-desde","c-hasta"), campos: seg("c-campo"), amigos: $("#c-amigos").value.trim() });
+    await dispatch("vigilante.yml", { fecha, horas: franja("c-desde","c-hasta"), campos: seg("c-campo"), amigos: amigosMarcados("c-amigos").join(",") });
     toast("Vigilando — mira Actividad");
   }catch(e){ toast(errMsg(e), true); }
   btn.disabled=false; btn.textContent="Vigilar ahora";
@@ -508,9 +586,9 @@ async function loadRuns(){
       let cls="run-ning", txt="En curso";
       if(r.status==="completed"){ if(r.conclusion==="success"){cls="ok";txt="OK";} else {cls="fail";txt=r.conclusion||"Fallo";} }
       const when = new Date(r.created_at).toLocaleString("es-ES",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
-      return '<div class="run"><div style="flex:1"><div class="name">'+r.name+'</div><div class="when">'+when+'</div></div><span class="pill '+cls+'">'+txt+'</span></div>';
+      return '<div class="run"><div style="flex:1"><div class="name">'+esc(r.name)+'</div><div class="when">'+when+'</div></div><span class="pill '+cls+'">'+txt+'</span></div>';
     }).join("");
-  }catch(e){ box.innerHTML='<p class="muted">No pude cargar la actividad: '+errMsg(e)+'</p>'; }
+  }catch(e){ box.innerHTML='<p class="muted">No pude cargar la actividad: '+esc(errMsg(e))+'</p>'; }
 }
 $("#a-refresh").addEventListener("click", loadRuns);
 
@@ -525,7 +603,7 @@ function openSetup(){
   $("#setup").hidden=false;
   $("#s-err").textContent="";
   const connected = !!(cfg && cfg.token);
-  $("#s-close").hidden = !connected;   // solo se puede cerrar si ya está conectado
+  $("#s-close").hidden = !connected;
   if(cfg){ $("#s-user").value=cfg.user; $("#s-repo").value=cfg.repo; }
 }
 $("#gearBtn").addEventListener("click", openSetup);
@@ -537,15 +615,14 @@ $("#s-save").addEventListener("click", async ()=>{
   const err=$("#s-err"); err.style.color="var(--muted)";
   try{
     err.textContent="Conectando con GitHub…";
-    console.log("[caddie] pidiendo config.ini…");
     await getConfigIni();               // valida token + repo + que existe config.ini
-    console.log("[caddie] config.ini OK");
+    await cargarContactos();
     err.style.color="var(--accent-deep)"; err.textContent="Conectado ✓";
     saveCfg(cfg);
     $("#setup").hidden=true;
     $("#app").hidden=false;
-    prefill(); refreshSim();
-  }catch(e){ console.log("[caddie] error:", e); err.style.color="var(--danger)"; err.textContent = errMsg(e); }
+    prefill(); refreshSim(); renderAmigos("c-amigos", []);
+  }catch(e){ err.style.color="var(--danger)"; err.textContent = errMsg(e); }
 });
 
 function prefill(){
@@ -559,14 +636,19 @@ function prefill(){
   const camp = getKey(c,"campos")||"ambos";
   const s=$("#r-campo"); s.setAttribute("data-val",camp);
   s.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed", x.dataset.v===camp?"true":"false"));
-  $("#r-amigos").value = getKey(c,"amigos");
+  const amigosGuardados = getKey(c,"amigos").split(",").map(x=>x.trim()).filter(Boolean);
+  renderAmigos("r-amigos", amigosGuardados);
 }
 
 // ---------- boot ----------
 (async function(){
   cfg = loadCfg();
   if(cfg && cfg.token){
-    try{ await getConfigIni(); $("#app").hidden=false; prefill(); refreshSim(); }
+    try{
+      await getConfigIni();
+      await cargarContactos();
+      $("#app").hidden=false; prefill(); refreshSim(); renderAmigos("c-amigos", []);
+    }
     catch(e){ openSetup(); $("#s-err").textContent=errMsg(e); }
   } else {
     openSetup();
